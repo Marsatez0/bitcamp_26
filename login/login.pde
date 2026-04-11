@@ -1,6 +1,7 @@
 import processing.sound.*;
 
 SoundFile click;
+SoundFile narration;
 
 PImage bg;
 PImage icon;
@@ -27,6 +28,7 @@ float fadeAlpha = 0;
 
 void setup() {
   click = new SoundFile(this, "click_sound.mp3");
+  narration = new SoundFile(this, "ElevenLabs_Bitcamp.mp3");
   fullScreen();
   pixelDensity(1);
   bg = loadImage("login.jpg");
@@ -152,6 +154,8 @@ void drawLoginScreen() {
     rect(0, 0, displayWidth, displayHeight);
 
     if (fadeAlpha >= 255) {
+      if (soundOn)
+        narration.play();
       state = 1;
       fadeAlpha = 0;
     }

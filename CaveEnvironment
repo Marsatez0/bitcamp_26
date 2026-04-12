@@ -1,0 +1,651 @@
+// ============================================================
+//  Cave Hide & Seek — Processing 3D
+//
+//  SETUP: All .obj files go in the data/ folder:
+//    CaveEnvironment/
+//    ├── CaveEnvironment.pde
+//    └── data/
+//        ├── stone_tallB.obj  stone_tallC.obj  stone_tallF.obj
+//        ├── stone_tallG.obj  stone_tallH.obj  stone_tallI.obj
+//        ├── stone_tallJ.obj  stone_largeC.obj stone_largeD.obj
+//        ├── cliff_block_stone.obj
+//        ├── cliff_blockSlope_stone.obj
+//        └── cliff_blockDiagonal_stone.obj
+//
+//  Controls:
+//    W/S         → forward / backward
+//    A/D         → strafe left / right
+//    Mouse       → look (click window to capture)
+//    ESC         → quit
+// ============================================================
+
+import java.util.ArrayList;
+
+// --- World --
+final float FLOOR_Y    =  200;
+final float CEIL_Y     = -300;
+final float CAVE_HALF  = 1200;
+final float EYE_HEIGHT =  140;
+
+// Each cliff block is BLOCK_SC world units wide/deep (models are 1 unit).
+final float BLOCK_SC      = 180;
+// Platform height: MUST be an exact integer multiple of BLOCK_SC so blocks tile flush.
+final float PLAT_H        = BLOCK_SC * 1.0;   // 1 block tall
+// Nothing (platforms, clusters) may spawn within this radius of the player start.
+final float SPAWN_CLEAR_R = 500;
+
+// --- Player ---
+PVector playerPos    = new PVector(0, FLOOR_Y - EYE_HEIGHT, 0);
+float   currentFloor = FLOOR_Y;
+float   yaw          = 0;
+float   pitch        = 0;
+boolean mouseLocked  = false;
+boolean onPlatform   = false;  // true only when player reached top via slope
+int     cx, cy;
+
+// --- Movement ---
+boolean moveF, moveB, moveL, moveR;
+final float SPEED    = 5.0;
+final float PLAYER_R = 30;
+PVector prevPos = new PVector(0, 0, 0);  // player position at start of frame
+
+// --- Mouse ---
+int     prevMX = -1, prevMY = -1;
+boolean firstMouse = true;
+
+// --- Model banks ---
+PShape[] tallModels;
+PShape   cliffBlock, cliffSlope;
+
+// --- Scene lists ---
+ArrayList<RockInstance>     rocks       = new ArrayList<RockInstance>();
+ArrayList<Stalactite>       stalactites = new ArrayList<Stalactite>();
+ArrayList<Platform>         platforms   = new ArrayList<Platform>();
+
+// ============================================================
+void setup() {
+  size(1000, 650, P3D);
+  smooth(4);
+  cx = width / 2;
+  cy = height / 2;
+  loadModels();
+  generateCave();
+  noCursor();
+}
+
+// ============================================================
+//  Load models
+// ============================================================
+void loadModels() {
+  tallModels = new PShape[] {
+    loadShape("stone_tallA.obj"), loadShape("stone_tallB.obj"),
+    loadShape("stone_tallC.obj"), loadShape("stone_tallD.obj"),
+    loadShape("stone_tallE.obj"), loadShape("stone_tallF.obj"),
+    loadShape("stone_tallG.obj"), loadShape("stone_tallH.obj"),
+    loadShape("stone_tallI.obj"), loadShape("stone_tallJ.obj")
+  };
+  cliffBlock = loadShape("cliff_block_stone.obj");
+  cliffSlope = loadShape("cliff_blockSlope_stone.obj");
+  for (PShape s : tallModels) if (s != null) s.disableStyle();
+  if (cliffBlock != null) cliffBlock.disableStyle();
+  if (cliffSlope != null) cliffSlope.disableStyle();
+}
+
+// ============================================================
+//  Cave generation — platforms first, then clusters
+// ============================================================
+void generateCave() {
+  rocks.clear();
+  stalactites.clear();
+  platforms.clear();
+
+  // ---- 1. Place exactly 3 platforms, well separated ----
+  int   numPlat    = 3;
+  float minPlatGap = 500;
+  float platMinR   = SPAWN_CLEAR_R + 100;
+  float platMaxR   = CAVE_HALF - BLOCK_SC * 4;
+  int   platTries  = 0;
+  while (platforms.size() < numPlat && platTries < 5000) {
+    platTries++;
+    float angle = random(TWO_PI);
+    float r     = random(platMinR, platMaxR);
+    float px    = cos(angle) * r;
+    float pz    = sin(angle) * r;
+    if (abs(px) > platMaxR || abs(pz) > platMaxR) continue;
+    if (dist(px, pz, 0, 0) < platMinR) continue;
+    boolean tooClose = false;
+    for (Platform p : platforms) {
+      if (dist(px, pz, p.cx, p.cz) < minPlatGap) { tooClose = true; break; }
+    }
+    if (!tooClose) {
+      // Alternate axis per platform index so slopes face different directions across the cave
+      boolean longInX = (platforms.size() % 2 == 0);
+      platforms.add(new Platform(px, pz, longInX ? 2 : 1, longInX ? 1 : 2));
+    }
+  }
+
+  // ---- 2. Place clusters — avoid platform wall footprints ----
+  int     numClusters   = 12;
+  float   minClusterGap = 520;  // increased spacing between clusters
+  float   clusterRadius = 200;
+  PVector[] centres = new PVector[numClusters];
+  int placed = 0, cTries = 0;
+  while (placed < numClusters && cTries < 3000) {
+    cTries++;
+    float cx2 = random(-CAVE_HALF * 0.82, CAVE_HALF * 0.82);
+    float cz2 = random(-CAVE_HALF * 0.82, CAVE_HALF * 0.82);
+    if (dist(cx2, cz2, 0, 0) < SPAWN_CLEAR_R) continue;  // keep spawn area clear
+
+    // Must not sit on a platform wall edge (platforms handle their own rocks)
+    boolean blocked = false;
+    for (Platform p : platforms) {
+      if (p.onWallFootprint(cx2, cz2, clusterRadius)) { blocked = true; break; }
+    }
+    if (blocked) continue;
+
+    boolean tooClose = false;
+    for (int k = 0; k < placed; k++) {
+      if (dist(cx2, cz2, centres[k].x, centres[k].z) < minClusterGap) {
+        tooClose = true; break;
+      }
+    }
+    if (!tooClose) centres[placed++] = new PVector(cx2, 0, cz2);
+  }
+
+  // Spawn rocks per cluster — floor height depends on whether inside a platform
+  for (int c = 0; c < placed; c++) {
+    float baseFloor = floorHeightAt(centres[c].x, centres[c].z, FLOOR_Y - PLAT_H);
+
+    // Tall rocks 2–5 per cluster, stone_tall models only
+    int tc = (int) random(2, 6);
+    for (int i = 0; i < tc; i++) {
+      float angle = random(TWO_PI);
+      float r2    = random(40, clusterRadius);
+      float x = constrain(centres[c].x + cos(angle)*r2, -CAVE_HALF*0.88, CAVE_HALF*0.88);
+      float z = constrain(centres[c].z + sin(angle)*r2, -CAVE_HALF*0.88, CAVE_HALF*0.88);
+      float flr = floorHeightAt(x, z, FLOOR_Y - PLAT_H);
+      PShape m = tallModels[(int) random(tallModels.length)];
+      rocks.add(new RockInstance(m, new PVector(x, flr, z), random(220, 380), random(TWO_PI)));
+    }
+  }
+
+  // ---- 3. Stalactites ----
+  for (int i = 0; i < 80; i++) {
+    float x = random(-CAVE_HALF*0.9, CAVE_HALF*0.9);
+    float z = random(-CAVE_HALF*0.9, CAVE_HALF*0.9);
+    stalactites.add(new Stalactite(
+      new PVector(x, CEIL_Y, z), random(10,38), random(50,230), (int)random(5,9)));
+  }
+}
+
+// ============================================================
+//  Floor height at a world XZ position
+//  Returns the Y coordinate the player's feet should be at.
+//  (Lower Y = higher up in Processing's coordinate system)
+// ============================================================
+float floorHeightAt(float x, float z, float curFloor) {
+  for (Platform p : platforms) {
+    float h = p.heightAt(x, z, curFloor);
+    if (h != FLOOR_Y) return h;
+  }
+  return FLOOR_Y;
+}
+
+// ============================================================
+void draw() {
+  background(30, 26, 38);
+
+  ambientLight(90, 82, 100);
+  pointLight(255, 220, 160, playerPos.x, playerPos.y, playerPos.z);
+  pointLight(160, 140, 200, 0, FLOOR_Y-250, 0);
+  pointLight(120, 100, 180,  400, FLOOR_Y-100,  400);
+  pointLight(120, 100, 180, -400, FLOOR_Y-100, -400);
+  pointLight(120, 100, 180,  400, FLOOR_Y-100, -400);
+  pointLight(120, 100, 180, -400, FLOOR_Y-100,  400);
+
+  handleMovement();
+  setFPCamera();
+
+  drawFloor();
+  drawCeiling();
+  drawWalls();
+  for (Platform p   : platforms)   p.draw();
+  for (RockInstance r : rocks)     r.draw();
+  for (Stalactite s : stalactites) s.draw();
+
+  drawOverlay();
+}
+
+// ============================================================
+//  Camera
+// ============================================================
+void setFPCamera() {
+  PVector dir  = lookDir();
+  PVector look = PVector.add(playerPos, dir);
+  camera(playerPos.x, playerPos.y, playerPos.z,
+         look.x, look.y, look.z, 0, 1, 0);
+}
+PVector lookDir() {
+  float cp = cos(pitch);
+  return new PVector(sin(yaw)*cp, sin(pitch), cos(yaw)*cp);
+}
+
+// ============================================================
+//  Movement + elevation + collision
+// ============================================================
+void handleMovement() {
+  // Record position before this frame's movement for directional collision checks
+  prevPos.set(playerPos.x, playerPos.y, playerPos.z);
+
+  PVector forward = new PVector(sin(yaw), 0, cos(yaw));
+  PVector right   = new PVector(cos(yaw), 0, -sin(yaw));
+  if (moveF) playerPos.add(PVector.mult(forward,  SPEED));
+  if (moveB) playerPos.add(PVector.mult(forward, -SPEED));
+  if (moveR) playerPos.add(PVector.mult(right,    SPEED));
+  if (moveL) playerPos.add(PVector.mult(right,   -SPEED));
+
+  playerPos.x = constrain(playerPos.x, -CAVE_HALF+50, CAVE_HALF-50);
+  playerPos.z = constrain(playerPos.z, -CAVE_HALF+50, CAVE_HALF-50);
+
+  // Rock collision (XZ push-out)
+  resolveRockCollisions();
+
+  // Platform collision — cliffs block, slopes elevate
+  resolvePlatformCollision(prevPos);
+
+  // Snap upward instantly so the player smoothly rides slopes without sinking.
+  // Only lerp downward to animate falling off ledges.
+  float targetFloor = floorHeightAt(playerPos.x, playerPos.z, currentFloor);
+
+  // onPlatform: true whenever player is meaningfully above floor level
+  onPlatform = (currentFloor < FLOOR_Y - 5);
+
+  if (targetFloor <= currentFloor) {
+    currentFloor = targetFloor;
+  } else {
+    currentFloor = lerp(currentFloor, targetFloor, 0.12);
+  }
+  playerPos.y = currentFloor - EYE_HEIGHT;
+}
+
+// ---- Rock push-out ----
+void resolveRockCollisions() {
+  for (RockInstance r : rocks) {
+    float dx = playerPos.x - r.pos.x;
+    float dz = playerPos.z - r.pos.z;
+    float d  = sqrt(dx*dx + dz*dz);
+    float minD = PLAYER_R + r.collisionR;
+    if (d < minD && d > 0) {
+      float overlap = minD - d;
+      playerPos.x += (dx/d) * overlap;
+      playerPos.z += (dz/d) * overlap;
+    }
+  }
+}
+
+// ---- Platform cliff walls block horizontal movement ----
+void resolvePlatformCollision(PVector prev) {
+  for (Platform p : platforms) {
+    p.resolveCliffCollision(playerPos, prev, PLAYER_R);
+  }
+}
+
+// ============================================================
+//  Mouse look
+// ============================================================
+void mouseMoved()  { updateLook(); }
+void mouseDragged(){ updateLook(); }
+void updateLook() {
+  if (!mouseLocked) return;
+  if (firstMouse) { prevMX=mouseX; prevMY=mouseY; firstMouse=false; return; }
+  int dx = mouseX-prevMX, dy = mouseY-prevMY;
+  prevMX=mouseX; prevMY=mouseY;
+  if (abs(dx)>200 || abs(dy)>200) return;
+  yaw   -= dx*0.003;
+  pitch  = constrain(pitch+dy*0.003, -PI*0.42, PI*0.42);
+}
+void mousePressed() { mouseLocked=true; firstMouse=true; }
+void keyPressed() {
+  if (key=='w'||key=='W') moveF=true;
+  if (key=='s'||key=='S') moveB=true;
+  if (key=='a'||key=='A') moveR=true;
+  if (key=='d'||key=='D') moveL=true;
+}
+void keyReleased() {
+  if (key=='w'||key=='W') moveF=false;
+  if (key=='s'||key=='S') moveB=false;
+  if (key=='a'||key=='A') moveR=false;
+  if (key=='d'||key=='D') moveL=false;
+}
+
+// ============================================================
+//  Floor / ceiling / walls
+// ============================================================
+void drawFloor() {
+  noStroke(); fill(90, 82, 74);
+  pushMatrix(); translate(0,FLOOR_Y,0); rotateX(HALF_PI);
+  rect(-CAVE_HALF,-CAVE_HALF,CAVE_HALF*2,CAVE_HALF*2); popMatrix();
+}
+void drawCeiling() {
+  noStroke(); fill(65, 58, 72);
+  pushMatrix(); translate(0,CEIL_Y,0); rotateX(-HALF_PI);
+  rect(-CAVE_HALF,-CAVE_HALF,CAVE_HALF*2,CAVE_HALF*2); popMatrix();
+}
+void drawWalls() {
+  noStroke(); fill(78, 70, 64);
+  float midY=(FLOOR_Y+CEIL_Y)/2, wH=FLOOR_Y-CEIL_Y;
+  pushMatrix(); translate( CAVE_HALF,midY,0);        rotateY(-HALF_PI); rect(-CAVE_HALF,-wH/2,CAVE_HALF*2,wH); popMatrix();
+  pushMatrix(); translate(-CAVE_HALF,midY,0);        rotateY( HALF_PI); rect(-CAVE_HALF,-wH/2,CAVE_HALF*2,wH); popMatrix();
+  pushMatrix(); translate(0,midY, CAVE_HALF); rotateY(PI);     rect(-CAVE_HALF,-wH/2,CAVE_HALF*2,wH); popMatrix();
+  pushMatrix(); translate(0,midY,-CAVE_HALF);                  rect(-CAVE_HALF,-wH/2,CAVE_HALF*2,wH); popMatrix();
+}
+
+// ============================================================
+//  Overlay
+// ============================================================
+void drawOverlay() {
+  camera(); noLights();
+  noStroke(); fill(180,160,120,200); textSize(13); textAlign(LEFT);
+  text("WASD = move   |   Click = capture mouse   |   Mouse = look", 16, height-18);
+  stroke(180,160,120,160); strokeWeight(1.5);
+  line(width/2-10,height/2,width/2+10,height/2);
+  line(width/2,height/2-10,width/2,height/2+10);
+  hint(ENABLE_DEPTH_TEST);
+}
+
+
+// ============================================================
+//  PLATFORM — flat top (2×1 or 1×2) + 2 slope blocks, nothing else
+//
+//  The platform is ONLY:
+//    • A flat raised surface (2 blocks long, 1 block wide)
+//    • One slope block at each short end of the long axis
+//    • NO surrounding wall/cliff blocks whatsoever
+//
+//  Both slopes have their TALL end facing inward (toward each other)
+//  and their SHORT/LOW end facing outward — so the player walks up
+//  from outside toward the centre to ascend.
+//
+//  Long axis = X  (bW=2, bD=1):
+//    Slope A on +X end: dir=0, tall end faces -X (inward)
+//    Slope B on -X end: dir=1, tall end faces +X (inward)
+//
+//  Long axis = Z  (bW=1, bD=2):
+//    Slope A on +Z end: dir=2, tall end faces -Z (inward)
+//    Slope B on -Z end: dir=3, tall end faces +Z (inward)
+// ============================================================
+class Platform {
+  float cx, cz;
+  int   blocksW, blocksD;
+
+  // Flat top bounds
+  float x0, x1, z0, z1;
+
+  // Two slope footprints (A = positive-axis end, B = negative-axis end)
+  int   dirA, dirB;
+  float ax0, ax1, az0, az1;   // slope A footprint
+  float bx0, bx1, bz0, bz1;   // slope B footprint
+
+  Platform(float cx, float cz, int bW, int bD) {
+    this.cx      = cx;
+    this.cz      = cz;
+    this.blocksW = bW;
+    this.blocksD = bD;
+
+    float hw = (bW * BLOCK_SC) / 2.0;
+    float hd = (bD * BLOCK_SC) / 2.0;
+    x0 = cx - hw;  x1 = cx + hw;
+    z0 = cz - hd;  z1 = cz + hd;
+
+    if (bW > bD) {
+      // Long axis = X → slopes on ±X short ends
+      dirA = 0;  // +X end: tall end faces -X (inward)
+      dirB = 1;  // -X end: tall end faces +X (inward)
+      ax0 = x1;           ax1 = x1 + BLOCK_SC; az0 = z0; az1 = z1;
+      bx0 = x0 - BLOCK_SC; bx1 = x0;           bz0 = z0; bz1 = z1;
+    } else {
+      // Long axis = Z → slopes on ±Z short ends
+      dirA = 2;  // +Z end: tall end faces -Z (inward)
+      dirB = 3;  // -Z end: tall end faces +Z (inward)
+      ax0 = x0; ax1 = x1; az0 = z1;           az1 = z1 + BLOCK_SC;
+      bx0 = x0; bx1 = x1; bz0 = z0 - BLOCK_SC; bz1 = z0;
+    }
+  }
+
+  // ---- Height at world XZ ----
+  // curFloor: the player's current floor Y. Elevation only applies if the player
+  // is already above floor level (came up via slope) — prevents side-entry teleport.
+  float heightAt(float wx, float wz, float curFloor) {
+    float topY        = FLOOR_Y - PLAT_H;
+    boolean alreadyUp = (curFloor < FLOOR_Y - 5);
+
+    // On flat top — only elevate if player is already elevated
+    if (wx >= x0 && wx <= x1 && wz >= z0 && wz <= z1) {
+      return alreadyUp ? topY : FLOOR_Y;
+    }
+
+    // On slope ramp — elevate if:
+    //   a) already up (descending or traversing), OR
+    //   b) approaching from the outer (low) half of the ramp (t < 0.5).
+    // This lets the player climb from outside, and descend from the top,
+    // but prevents a floor-level player who enters from the inner side
+    // (e.g. walking under the flat top then into the slope zone) from
+    // being lifted and gaining an elevated state fraudulently.
+    if (wx >= ax0 && wx <= ax1 && wz >= az0 && wz <= az1) {
+      boolean onTravelAxis = (dirA <= 1) ? (wz >= z0 && wz <= z1)
+                                         : (wx >= x0 && wx <= x1);
+      if (onTravelAxis) {
+        float t = slopeT(dirA, wx, wz);
+        if (alreadyUp || t < 0.5) return FLOOR_Y - PLAT_H * t;
+      }
+    }
+    if (wx >= bx0 && wx <= bx1 && wz >= bz0 && wz <= bz1) {
+      boolean onTravelAxis = (dirB <= 1) ? (wz >= z0 && wz <= z1)
+                                         : (wx >= x0 && wx <= x1);
+      if (onTravelAxis) {
+        float t = slopeT(dirB, wx, wz);
+        if (alreadyUp || t < 0.5) return FLOOR_Y - PLAT_H * t;
+      }
+    }
+    return FLOOR_Y;
+  }
+
+  // t=0 at outer/low end, t=1 at inner/tall end (touching flat top)
+  float slopeT(int dir, float wx, float wz) {
+    float t = 0;
+    switch(dir) {
+      case 0: t = (ax1 - wx) / BLOCK_SC; break; // +X ramp: ax1=outer/low, ax0=inner/tall
+      case 1: t = (wx - bx0) / BLOCK_SC; break; // -X ramp: bx0=outer/low, bx1=inner/tall
+      case 2: t = (az1 - wz) / BLOCK_SC; break; // +Z ramp: az1=outer/low, az0=inner/tall
+      default: t = (wz - bz0) / BLOCK_SC; break;// -Z ramp: bz0=outer/low, bz1=inner/tall
+    }
+    return constrain(t, 0, 1);
+  }
+
+  // ---- Cluster exclusion ----
+  boolean onWallFootprint(float wx, float wz, float margin) {
+    float fx0 = min(x0, min(ax0, bx0)), fx1 = max(x1, max(ax1, bx1));
+    float fz0 = min(z0, min(az0, bz0)), fz1 = max(z1, max(az1, bz1));
+    return (wx > fx0 - margin && wx < fx1 + margin &&
+            wz > fz0 - margin && wz < fz1 + margin);
+  }
+
+  // ---- Collision ----
+  void resolveCliffCollision(PVector pos, PVector prev, float pR) {
+    float playerFeetY = pos.y + EYE_HEIGHT;
+    float topY        = FLOOR_Y - PLAT_H;
+
+    // Player is on top of flat surface — no collision needed
+    if (playerFeetY <= topY + 12) return;
+
+    boolean elevated = (playerFeetY < FLOOR_Y - 5);
+
+    if (elevated) {
+      // Skip body block if player is in a slope footprint — they are mid-climb
+      // or descending, and need to cross freely between slope and flat top.
+      boolean inSlopeA = (pos.x >= ax0 && pos.x <= ax1 && pos.z >= az0 && pos.z <= az1);
+      boolean inSlopeB = (pos.x >= bx0 && pos.x <= bx1 && pos.z >= bz0 && pos.z <= bz1);
+      if (!inSlopeA && !inSlopeB) {
+        pushOutOfWall(pos, prev, x0, x1, z0, z1, pR);
+      }
+    }
+
+    // Triangular side walls on each slope
+    pushSlopeTriangle(pos, prev, dirA, ax0, ax1, az0, az1, pR);
+    pushSlopeTriangle(pos, prev, dirB, bx0, bx1, bz0, bz1, pR);
+  }
+
+  // Block the two side edges of a slope with height-aware (triangular) collision.
+  // t=0 at the outer/low tip, t=1 at the inner/high edge touching the flat top.
+  // wallH = PLAT_H * t = ramp surface height at the player's depth into the slope.
+  // Only block if the player's feet are below the ramp surface at that cross-section.
+  void pushSlopeTriangle(PVector pos, PVector prev, int dir,
+                         float sx0, float sx1, float sz0, float sz1, float pR) {
+    float playerFeetY = pos.y + EYE_HEIGHT;
+
+    // How far along the slope travel axis is the player? (0=outer low, 1=inner high)
+    float t;
+    switch(dir) {
+      case 0: t = (sx1 - pos.x) / BLOCK_SC; break;  // +X slope: high end at sx0
+      case 1: t = (pos.x - sx0) / BLOCK_SC; break;  // -X slope: high end at sx1
+      case 2: t = (sz1 - pos.z) / BLOCK_SC; break;  // +Z slope: high end at sz0
+      default: t = (pos.z - sz0) / BLOCK_SC; break; // -Z slope: high end at sz1
+    }
+    t = constrain(t, 0, 1);
+    float wallH = PLAT_H * t;
+
+    // Only block if the player's feet are below the ramp surface here.
+    // At t=0 (outer tip): wallH=0, FLOOR_Y-0=200, player at floor (200) is NOT < 200 → no block (open). ✓
+    // At t=1 (inner end): wallH=PLAT_H, FLOOR_Y-PLAT_H=20, player at floor (200) IS > 20 → block. ✓
+    if (playerFeetY <= FLOOR_Y - wallH + 15) return;  // 15-unit margin for ramp-top transitions
+
+    // Block only the side edges of the slope (not the travel-axis faces)
+    if (dir <= 1) {
+      // X-axis slope — side walls along Z edges
+      pushOutOfWall(pos, prev, sx0, sx1, sz0 - BLOCK_SC * 0.1, sz0, pR);
+      pushOutOfWall(pos, prev, sx0, sx1, sz1, sz1 + BLOCK_SC * 0.1, pR);
+    } else {
+      // Z-axis slope — side walls along X edges
+      pushOutOfWall(pos, prev, sx0 - BLOCK_SC * 0.1, sx0, sz0, sz1, pR);
+      pushOutOfWall(pos, prev, sx1, sx1 + BLOCK_SC * 0.1, sz0, sz1, pR);
+    }
+  }
+
+  // Push pos out of wall AABB using smallest-overlap in XZ.
+  // No prev check — height-gating in the callers handles all "allow through" logic.
+  void pushOutOfWall(PVector pos, PVector prev, float minX, float maxX, float minZ, float maxZ, float expand) {
+    float ex0 = minX - expand, ex1 = maxX + expand;
+    float ez0 = minZ - expand, ez1 = maxZ + expand;
+    if (!(pos.x > ex0 && pos.x < ex1 && pos.z > ez0 && pos.z < ez1)) return;
+    float dL = pos.x - ex0, dR = ex1 - pos.x;
+    float dB = pos.z - ez0, dF = ez1 - pos.z;
+    float mn = min(min(dL, dR), min(dB, dF));
+    if      (mn == dL) pos.x = ex0;
+    else if (mn == dR) pos.x = ex1;
+    else if (mn == dB) pos.z = ez0;
+    else               pos.z = ez1;
+  }
+
+  // ---- Draw: top surface + slopes ----
+  void draw() {
+    float topY  = FLOOR_Y - PLAT_H;
+    float by    = FLOOR_Y;
+    noStroke();
+
+    // Flat top surface
+    fill(100, 92, 84);
+    pushMatrix();
+    translate((x0+x1)/2, topY, (z0+z1)/2);
+    rotateX(HALF_PI);
+    rect(-(x1-x0)/2, -(z1-z0)/2, x1-x0, z1-z0);
+    popMatrix();
+
+    // Slope A
+    fill(115, 106, 96);
+    drawSlopeBlock(ax0, by, az0, dirA);
+    // Slope B
+    drawSlopeBlock(bx0, by, bz0, dirB);
+  }
+
+  void drawSlopeBlock(float bx, float by, float bz, int dir) {
+    if (cliffSlope == null) {
+      // Fallback: draw a plain box if no model loaded
+      pushMatrix();
+      translate(bx + BLOCK_SC / 2, by - BLOCK_SC / 2, bz + BLOCK_SC / 2);
+      box(BLOCK_SC, BLOCK_SC, BLOCK_SC);
+      popMatrix();
+      return;
+    }
+    pushMatrix();
+    translate(bx + BLOCK_SC / 2, by, bz + BLOCK_SC / 2);
+    // Rotate so the TALL end faces inward (toward the flat top):
+    // dir 0 (+X end): tall end → -X direction → rotateY(HALF_PI)
+    // dir 1 (-X end): tall end → +X direction → rotateY(-HALF_PI)
+    // dir 2 (+Z end): tall end → -Z direction → rotateY(PI)
+    // dir 3 (-Z end): tall end → +Z direction → rotateY(0)
+    switch(dir) {
+      case 0: rotateY( HALF_PI); break;
+      case 1: rotateY(-HALF_PI); break;
+      case 2: rotateY(0);       break;
+      default: rotateY(PI);       break;
+    }
+    scale(BLOCK_SC, -BLOCK_SC, BLOCK_SC);
+    shape(cliffSlope, 0, 0);
+    popMatrix();
+  }
+}
+
+
+// ============================================================
+//  RockInstance
+// ============================================================
+class RockInstance {
+  PShape model; PVector pos; float sc, rot, collisionR;
+  RockInstance(PShape model, PVector pos, float sc, float rot) {
+    this.model      = model;
+    this.pos        = pos.copy();
+    this.sc         = sc;
+    this.rot        = rot;
+    this.collisionR = sc * 0.45;
+  }
+  void draw() {
+    if (model==null) return;
+    pushMatrix();
+    translate(pos.x, pos.y, pos.z);
+    rotateY(rot);
+    scale(sc, -sc, sc);
+    fill(155, 145, 133); noStroke();
+    shape(model, 0, 0);
+    popMatrix();
+  }
+}
+
+
+// ============================================================
+//  Stalactite
+// ============================================================
+class Stalactite {
+  PVector pos; float baseR, h; int sides; color col;
+  Stalactite(PVector pos, float baseR, float h, int sides) {
+    this.pos=pos.copy(); this.baseR=baseR; this.h=h; this.sides=sides;
+    int v=(int)random(100,160); col=color(v,v-8,v+5);
+  }
+  void draw() {
+    pushMatrix(); translate(pos.x,pos.y,pos.z); rotateX(PI);
+    fill(col); noStroke();
+    float step=TWO_PI/sides;
+    beginShape(TRIANGLE_STRIP);
+    for (int i=0;i<=sides;i++) {
+      float a=i*step, br=baseR*(0.85+0.15*sin(i*1.7+baseR));
+      vertex(cos(a)*br,0,sin(a)*br); vertex(0,-h,0);
+    }
+    endShape();
+    beginShape(TRIANGLE_FAN); vertex(0,0,0);
+    for (int i=sides;i>=0;i--) {
+      float a=i*step, br=baseR*(0.85+0.15*sin(i*1.7+baseR));
+      vertex(cos(a)*br,0,sin(a)*br);
+    }
+    endShape();
+    popMatrix();
+  }
+}
